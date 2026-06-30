@@ -10,6 +10,9 @@
 open! IStd
 module F = Format
 
+let extra_decls : Textual.Module.decl list ref = ref []
+let goroutine_counter : int ref = ref 0
+
 type cst_node = TreeSitterFFI.cst_node =
   { tag: string
   ; field: string option
@@ -158,7 +161,8 @@ type func_ctx =
   ; mutable locals: (Textual.VarName.t * Textual.Typ.annotated) list
   ; mutable loop_break: Textual.NodeName.t option
   ; mutable loop_continue: Textual.NodeName.t option
-  ; var_types: (string, Textual.Typ.t) Stdlib.Hashtbl.t }
+  ; var_types: (string, Textual.Typ.t) Stdlib.Hashtbl.t
+  ; mutable deferred: (Textual.QualifiedProcName.t * Textual.Exp.t list) list }
 
 let mk_func_ctx () =
   { blocks= []
@@ -167,7 +171,8 @@ let mk_func_ctx () =
   ; locals= []
   ; loop_break= None
   ; loop_continue= None
-  ; var_types= Stdlib.Hashtbl.create 16 }
+  ; var_types= Stdlib.Hashtbl.create 16
+  ; deferred= [] }
 
 
 let new_block_label ctx =
@@ -207,6 +212,31 @@ let add_local ctx name typ =
 
 
 let lookup_var_type ctx name = Stdlib.Hashtbl.find_opt ctx.var_types name
+
+let emit_deferred ctx block l =
+  (* Deferred calls are queued LIFO (head = last-deferred); emit in that order at function exit. *)
+  List.iter ctx.deferred ~f:(fun (proc_name, args) ->
+      let id = new_temp ctx in
+      add_instr block
+        (Textual.Instr.Let {id= Some id; exp= Textual.Exp.call_non_virtual proc_name args; loc= l}) )
+
+
+let build_nodes ctx =
+  List.filter_map (List.rev ctx.blocks) ~f:(fun b ->
+      match b.last with
+      | None ->
+          None
+      | Some last ->
+          let instrs = List.rev b.instrs in
+          Some
+            { Textual.Node.label= b.label
+            ; ssa_parameters= []
+            ; exn_succs= []
+            ; last
+            ; instrs
+            ; last_loc= b.last_loc
+            ; label_loc= Textual.Location.Unknown } )
+
 
 (* ---------- Operator text extraction ---------- *)
 
@@ -588,6 +618,29 @@ and translate_composite_literal ctx block (node : cst_node) : Textual.Exp.t =
       Const Null
 
 
+(* ---------- Function/method parameters ---------- *)
+
+let translate_param_list (params_node : cst_node) :
+    (Textual.VarName.t * Textual.Typ.t) list =
+  List.concat_map params_node.children ~f:(fun param ->
+      if not (String.equal param.tag "parameter_declaration") then []
+      else
+        let type_node = find_field param.children "type" in
+        let typ =
+          Option.value_map type_node ~default:Textual.Typ.Int ~f:go_type_to_textual
+        in
+        let names =
+          find_all_field param.children "name"
+          @ find_by_tag param.children "identifier"
+        in
+        if List.is_empty names then
+          (* unnamed parameter: just the type *)
+          [(Textual.VarName.of_string (F.sprintf "p%d" (List.length params_node.children)), typ)]
+        else
+          List.map names ~f:(fun name_node ->
+              (Textual.VarName.of_string (get_text name_node), typ) ) )
+
+
 (* ---------- Statement translation ---------- *)
 
 let rec translate_stmt ctx (block : block_acc) (node : cst_node) : block_acc =
@@ -616,17 +669,87 @@ let rec translate_stmt ctx (block : block_acc) (node : cst_node) : block_acc =
   | "block" ->
       translate_block ctx block node
   | "go_statement" ->
-      (* go f() — just call f() as a regular call, ignore concurrency *)
-      let inner = find_first_by_tag node.children "call_expression" in
-      Option.iter inner ~f:(fun call -> ignore (translate_call ctx block call)) ;
+      let l = loc node in
+      ( match find_first_by_tag node.children "call_expression" with
+      | None ->
+          ()
+      | Some call_node -> (
+          let func_node = find_field call_node.children "function" in
+          match func_node with
+          | Some f when String.equal f.tag "func_literal" ->
+              let name = F.sprintf "__goroutine_%d" !goroutine_counter in
+              incr goroutine_counter ;
+              ignore (translate_goroutine_literal name f ctx block l)
+          | _ ->
+              ignore (translate_call ctx block call_node) ) ) ;
       block
   | "defer_statement" ->
-      (* defer f() — approximate by calling immediately at call site *)
-      let inner = find_first_by_tag node.children "call_expression" in
-      Option.iter inner ~f:(fun call -> ignore (translate_call ctx block call)) ;
+      ( match find_first_by_tag node.children "call_expression" with
+      | None ->
+          ()
+      | Some call_node ->
+          let l = loc call_node in
+          let func_node = find_field call_node.children "function" in
+          let arguments = find_field call_node.children "arguments" in
+          let args =
+            match arguments with
+            | None ->
+                []
+            | Some args_node ->
+                List.filter_map args_node.children ~f:(fun c ->
+                    match c.tag with
+                    | "," | "(" | ")" | "..." ->
+                        None
+                    | _ ->
+                        let e = translate_expr ctx block c in
+                        let id = new_temp ctx in
+                        add_instr block (Textual.Instr.Let {id= Some id; exp= e; loc= l}) ;
+                        Some (Textual.Exp.Var id) )
+          in
+          let proc_name =
+            match func_node with
+            | Some f -> (
+                match f.tag with
+                | "selector_expression" ->
+                    let method_ =
+                      find_field f.children "field"
+                      |> Option.value_map ~default:"unknown" ~f:get_text
+                    in
+                    let recv =
+                      find_field f.children "operand"
+                      |> Option.value_map ~default:"" ~f:get_text
+                    in
+                    let qname =
+                      if String.is_empty recv then method_
+                      else F.sprintf "%s.%s" recv method_
+                    in
+                    Textual.ProcDecl.make_toplevel_name qname Textual.Location.Unknown
+                | _ ->
+                    Textual.ProcDecl.make_toplevel_name (get_text f) Textual.Location.Unknown )
+            | None ->
+                Textual.ProcDecl.make_toplevel_name "__deferred_unknown" Textual.Location.Unknown
+          in
+          ctx.deferred <- (proc_name, args) :: ctx.deferred ) ;
       block
   | "send_statement" ->
-      (* ch <- val — send to channel, model as opaque call *)
+      let l = loc node in
+      let channel = find_field node.children "channel" in
+      let value = find_field node.children "value" in
+      let ch_exp =
+        Option.value_map channel ~default:(Textual.Exp.Const Null)
+          ~f:(translate_expr ctx block)
+      in
+      let val_exp =
+        Option.value_map value ~default:(Textual.Exp.Const (Int Z.zero))
+          ~f:(translate_expr ctx block)
+      in
+      let send_name =
+        Textual.ProcDecl.make_toplevel_name "__infer_channel_send" Textual.Location.Unknown
+      in
+      let id = new_temp ctx in
+      add_instr block
+        (Textual.Instr.Let
+           {id= Some id; exp= Textual.Exp.call_non_virtual send_name [ch_exp; val_exp]; loc= l}) ;
       block
   | "labeled_statement" ->
       let body = find_field node.children "statement" in
@@ -922,6 +1045,7 @@ and translate_return ctx block (node : cst_node) : block_acc =
     |> List.concat
   in
   let ret_exp = match exprs with [e] -> e | _ -> Const (Int Z.zero) in
+  emit_deferred ctx block l ;
   set_term block (Textual.Terminator.Ret ret_exp) l ;
   new_block ctx
 
@@ -1141,27 +1265,59 @@ and translate_switch ctx block (node : cst_node) : block_acc =
   merge_block
 
 
-(* ---------- Function/method parameters ---------- *)
+and translate_goroutine_literal name (func_literal_node : cst_node) parent_ctx parent_block l =
+  let params_node = find_field func_literal_node.children "parameters" in
+  let body_node = find_field func_literal_node.children "body" in
+  let params = match params_node with Some p -> translate_param_list p | None -> [] in
+  let qname =
+    Textual.QualifiedProcName.make_qualified_proc_name Textual.QualifiedProcName.TopLevel
+      (Textual.ProcName.of_string name)
+  in
+  let proc_decl =
+    { Textual.ProcDecl.qualified_name= qname
+    ; formals_types=
+        Some (List.map params ~f:(fun (_, t) -> Textual.Typ.mk_without_attributes t))
+    ; result_type= Textual.Typ.mk_without_attributes Textual.Typ.Void
+    ; attributes= [] }
+  in
+  let decls =
+    match body_node with
+    | None ->
+        [Textual.Module.Procdecl proc_decl]
+    | Some body ->
+        let ctx = mk_func_ctx () in
+        List.iter params ~f:(fun (vn, typ) -> add_local ctx vn typ) ;
+        let entry = new_block ctx in
+        let _ = translate_block ctx entry body in
+        List.iter ctx.blocks ~f:(fun b ->
+            if Option.is_none b.last then (
+              emit_deferred ctx b Textual.Location.Unknown ;
+              set_term b (Textual.Terminator.Ret (Const (Int Z.zero))) Textual.Location.Unknown ) ) ;
+        let nodes = build_nodes ctx in
+        let pdesc =
+          { Textual.ProcDesc.procdecl= proc_decl
+          ; fresh_ident= None
+          ; nodes
+          ; start=
+              ( match nodes with
+              | n :: _ ->
+                  n.label
+              | [] ->
+                  Textual.NodeName.of_string "bb0" )
+          ; params= List.map params ~f:fst
+          ; locals= ctx.locals
+          ; exit_loc= Textual.Location.Unknown }
+        in
+        [Textual.Module.Proc pdesc]
+  in
+  extra_decls := decls @ !extra_decls ;
+  let id = new_temp parent_ctx in
+  add_instr parent_block
+    (Textual.Instr.Let {id= Some id; exp= Textual.Exp.call_non_virtual qname []; loc= l}) ;
+  Textual.Exp.Var id
 
-let translate_param_list (params_node : cst_node) :
-    (Textual.VarName.t * Textual.Typ.t) list =
-  List.concat_map params_node.children ~f:(fun param ->
-      if not (String.equal param.tag "parameter_declaration") then []
-      else
-        let type_node = find_field param.children "type" in
-        let typ =
-          Option.value_map type_node ~default:Textual.Typ.Int ~f:go_type_to_textual
-        in
-        let names =
-          find_all_field param.children "name"
-          @ find_by_tag param.children "identifier"
-        in
-        if List.is_empty names then
-          (* unnamed parameter: just the type *)
-          [(Textual.VarName.of_string (F.sprintf "p%d" (List.length params_node.children)), typ)]
-        else
-          List.map names ~f:(fun name_node ->
-              (Textual.VarName.of_string (get_text name_node), typ) ) )
+
+(* translate_param_list is defined above, before the translate_stmt let-rec group *)
 
 
 (* ---------- Auto-declaration of undeclared functions ---------- *)
@@ -1244,24 +1400,10 @@ let translate_function_decl ~file_name ~declared_names (node : cst_node) :
       let entry = new_block ctx in
       let _ = translate_block ctx entry body in
       List.iter ctx.blocks ~f:(fun b ->
-          if Option.is_none b.last then
-            set_term b (Textual.Terminator.Ret (Const (Int Z.zero))) Textual.Location.Unknown ) ;
-      let nodes =
-        List.filter_map (List.rev ctx.blocks) ~f:(fun b ->
-            match b.last with
-            | None ->
-                None
-            | Some last ->
-                let instrs = List.rev b.instrs in
-                Some
-                  { Textual.Node.label= b.label
-                  ; ssa_parameters= []
-                  ; exn_succs= []
-                  ; last
-                  ; instrs
-                  ; last_loc= b.last_loc
-                  ; label_loc= Textual.Location.Unknown } )
-      in
+          if Option.is_none b.last then (
+            emit_deferred ctx b Textual.Location.Unknown ;
+            set_term b (Textual.Terminator.Ret (Const (Int Z.zero))) Textual.Location.Unknown ) ) ;
+      let nodes = build_nodes ctx in
       let locals = ctx.locals in
       let pdesc =
         { Textual.ProcDesc.procdecl= proc_decl
@@ -1373,24 +1515,10 @@ let translate_method_decl ~file_name ~declared_names (node : cst_node) :
       let entry = new_block ctx in
       let _ = translate_block ctx entry body in
       List.iter ctx.blocks ~f:(fun b ->
-          if Option.is_none b.last then
-            set_term b (Textual.Terminator.Ret (Const (Int Z.zero))) Textual.Location.Unknown ) ;
-      let nodes =
-        List.filter_map (List.rev ctx.blocks) ~f:(fun b ->
-            match b.last with
-            | None ->
-                None
-            | Some last ->
-                let instrs = List.rev b.instrs in
-                Some
-                  { Textual.Node.label= b.label
-                  ; ssa_parameters= []
-                  ; exn_succs= []
-                  ; last
-                  ; instrs
-                  ; last_loc= b.last_loc
-                  ; label_loc= Textual.Location.Unknown } )
-      in
+          if Option.is_none b.last then (
+            emit_deferred ctx b Textual.Location.Unknown ;
+            set_term b (Textual.Terminator.Ret (Const (Int Z.zero))) Textual.Location.Unknown ) ) ;
+      let nodes = build_nodes ctx in
       let pdesc =
         { Textual.ProcDesc.procdecl= proc_decl
         ; fresh_ident= None
@@ -1461,6 +1589,8 @@ let translate_type_decl (node : cst_node) : Textual.Module.decl list =
 (* ---------- Top-level translation ---------- *)
 
 let translate_cst (root : cst_node) ~file_name : Textual.Module.t =
+  extra_decls := [] ;
+  goroutine_counter := 0 ;
   let source_file = Textual.SourceFile.create file_name in
   let attrs = [Textual.Attr.mk_source_language Textual.Lang.C] in
   (* Collect declared function names *)
@@ -1486,4 +1616,4 @@ let translate_cst (root : cst_node) ~file_name : Textual.Module.t =
         | _ ->
             [] )
   in
-  {Textual.Module.attrs; decls; sourcefile= source_file}
+  {Textual.Module.attrs; decls= decls @ !extra_decls; sourcefile= source_file}

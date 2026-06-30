@@ -74,8 +74,31 @@ func switchExample(x int) string {
 	}
 }
 
+// goroutineDeref spawns an anonymous goroutine that dereferences a nil pointer.
+func goroutineDeref(ch chan int) {
+	n := mayReturnNil(false)
+	go func() {
+		// Pulse should detect this null dereference inside the goroutine body.
+		ch <- n.Value
+	}()
+}
+
+// deferExample defers cleanup; args are evaluated at the defer site.
+func deferExample(n *Node) int {
+	defer safeRead(n)
+	return unsafeRead(n) // null deref if n is nil
+}
+
+// channelSend models a channel send for Pulse data-flow.
+func channelSend(ch chan int, n *Node) {
+	ch <- n.Value // null deref if n is nil
+}
+
 func main() {
 	_ = buildList()
 	_ = loopSum(10)
 	_ = callerDerefsMaybeNil()
+	ch := make(chan int, 1)
+	goroutineDeref(ch)
+	_ = deferExample(nil)
 }
