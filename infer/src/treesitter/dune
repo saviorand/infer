@@ -25,7 +25,7 @@
  (libraries core xmlm IStdlib IBase IR Textuallib)
  (foreign_stubs
   (language c)
-  (names tree_sitter_stubs tree_sitter_runtime tree_sitter_c_grammar)
+  (names tree_sitter_stubs tree_sitter_runtime tree_sitter_c_grammar tree_sitter_go_grammar)
   (flags
    (:include c_flags.sexp)))
  (preprocess
@@ -48,4 +48,6 @@
     (echo %{project_root})
     (echo "/src/treesitter/vendor/tree-sitter/src -I ")
     (echo %{project_root})
-    (echo "/src/treesitter/vendor/tree-sitter-c/src -std=c11 -fPIC -w)")))))
+    (echo "/src/treesitter/vendor/tree-sitter-c/src -I ")
+    (echo %{project_root})
+    (echo "/src/treesitter/vendor/tree-sitter-go/src -std=c11 -fPIC -w)")))))

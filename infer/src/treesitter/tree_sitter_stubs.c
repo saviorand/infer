@@ -27,8 +27,9 @@
 
 #include "tree_sitter/api.h"
 
-/* Forward declaration of the bundled C grammar */
+/* Forward declarations of bundled grammars */
 extern const TSLanguage *tree_sitter_c(void);
+extern const TSLanguage *tree_sitter_go(void);
 
 /* Read entire file into a malloc'd buffer. Returns NULL on failure. */
 static char *read_file(const char *path, uint32_t *out_len) {
@@ -164,16 +165,12 @@ static value node_to_ocaml(TSNode node, const char *source, const char *field_na
 }
 
 /*
- * OCaml external: parse_file : string -> cst_node
- *
- * Parses the given file path with tree-sitter using the bundled C grammar
- * and returns the root translation_unit node.
+ * Generic parse helper — parses a file using the given language grammar.
  */
-CAMLprim value caml_tree_sitter_parse_file(value filename) {
-  CAMLparam1(filename);
+static value parse_file_with_lang(const char *path, const TSLanguage *lang,
+                                   const char *err_prefix) {
+  CAMLparam0();
   CAMLlocal1(result);
-
-  const char *path = String_val(filename);
 
   uint32_t source_len = 0;
   char *source = read_file(path, &source_len);
@@ -182,13 +179,13 @@ CAMLprim value caml_tree_sitter_parse_file(value filename) {
   }
 
   TSParser *parser = ts_parser_new();
-  ts_parser_set_language(parser, tree_sitter_c());
+  ts_parser_set_language(parser, lang);
 
   TSTree *tree = ts_parser_parse_string(parser, NULL, source, source_len);
   if (!tree) {
     free(source);
     ts_parser_delete(parser);
-    caml_failwith("tree_sitter_parse_file: parse failed");
+    caml_failwith(err_prefix);
   }
 
   TSNode root = ts_tree_root_node(tree);
@@ -198,5 +195,32 @@ CAMLprim value caml_tree_sitter_parse_file(value filename) {
   ts_parser_delete(parser);
   free(source);
 
+  CAMLreturn(result);
+}
+
+/*
+ * OCaml external: parse_file : string -> cst_node
+ *
+ * Parses the given file path with tree-sitter using the bundled C grammar
+ * and returns the root translation_unit node.
+ */
+CAMLprim value caml_tree_sitter_parse_file(value filename) {
+  CAMLparam1(filename);
+  CAMLlocal1(result);
+  result = parse_file_with_lang(String_val(filename), tree_sitter_c(),
+                                 "tree_sitter_parse_file: parse failed");
+  CAMLreturn(result);
+}
+
+/*
+ * OCaml external: parse_go_file : string -> cst_node
+ *
+ * Parses the given Go source file with the bundled Go grammar.
+ */
+CAMLprim value caml_tree_sitter_parse_go_file(value filename) {
+  CAMLparam1(filename);
+  CAMLlocal1(result);
+  result = parse_file_with_lang(String_val(filename), tree_sitter_go(),
+                                 "tree_sitter_parse_go_file: parse failed");
   CAMLreturn(result);
 }

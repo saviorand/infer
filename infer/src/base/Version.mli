@@ -45,4 +45,6 @@ val python_enabled : bool
 
 val swift_enabled : bool
 
+val golang_enabled : bool
+
 val rust_enabled : bool

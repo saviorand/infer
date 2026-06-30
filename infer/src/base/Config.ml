@@ -22,6 +22,7 @@ type build_system =
   | BBuck2
   | BClang
   | BErlc
+  | BGo
   | BGradle
   | BHackc
   | BJava
@@ -89,6 +90,7 @@ let build_system_exe_assoc =
   ; (BMvn, "mvn")
   ; (BMvn, "mvnw")
   ; (BNdk, "ndk-build")
+  ; (BGo, "go")
   ; (BPython, "python3")
   ; (BRebar3, "rebar3")
   ; (BRust, "rustc")

@@ -19,6 +19,8 @@ type cst_node =
 
 external parse_file : string -> cst_node = "caml_tree_sitter_parse_file"
 
+external parse_go_file : string -> cst_node = "caml_tree_sitter_parse_go_file"
+
 let rec pp_cst_node fmt ?(indent = 0) node =
   let pad = String.make (indent * 2) ' ' in
   let field_str = match node.field with Some f -> F.sprintf " field=%s" f | None -> "" in

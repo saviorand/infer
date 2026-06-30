@@ -43,15 +43,17 @@ let preprocess source_file preprocessor_cmd =
         (IUnix.Exit_or_signal.to_string_hum status)
 
 
-(** Determine the source language from a file extension. Only C is currently supported. *)
+(** Determine the source language from a file extension. C and Go are supported. *)
 let lang_of_file source_file =
   match Filename.split_extension source_file with
   | _, Some "c" | _, Some "h" ->
       `C
+  | _, Some "go" ->
+      `Go
   | _, Some ext ->
       L.die UserError
         "tree-sitter capture: unsupported file extension '.%s' for %s.@\n\
-         Currently only C (.c, .h) files are supported."
+         Currently C (.c, .h) and Go (.go) files are supported."
         ext source_file
   | _, None ->
       L.die UserError "tree-sitter capture: cannot determine language for %s (no extension)."
@@ -63,10 +65,10 @@ let capture_file source_file =
   try
     let lang = lang_of_file source_file in
     let parse_file =
-      match Config.tree_sitter_preprocessor with
-      | Some cmd ->
+      match (lang, Config.tree_sitter_preprocessor) with
+      | `C, Some cmd ->
           preprocess source_file cmd
-      | None ->
+      | _ ->
           source_file
     in
     let textual =
@@ -74,6 +76,9 @@ let capture_file source_file =
       | `C ->
           let root = TreeSitterFFI.parse_file parse_file in
           TreeSitterCTranslator.translate_cst root ~file_name:source_file
+      | `Go ->
+          let root = TreeSitterFFI.parse_go_file parse_file in
+          TreeSitterGoTranslator.translate_cst root ~file_name:source_file
     in
     if Config.debug_mode || Config.dump_textual then dump_textual_file source_file textual ;
     let verified_textual =

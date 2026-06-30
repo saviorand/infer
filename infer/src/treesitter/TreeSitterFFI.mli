@@ -23,6 +23,9 @@ type cst_node =
 val parse_file : string -> cst_node
 (** Parse a C source file and return the root CST node (translation_unit). *)
 
+val parse_go_file : string -> cst_node
+(** Parse a Go source file and return the root CST node (source_file). *)
+
 val pp_cst_node : Format.formatter -> ?indent:int -> cst_node -> unit
 [@@warning "-unused-value-declaration"]
 (** Pretty-print a CST node tree in S-expression style for debugging. Used only by unit tests. *)

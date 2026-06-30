@@ -23,6 +23,7 @@ type mode =
   | Clang of {compiler: Clang.compiler; prog: string; args: string list}
   | ClangCompilationDB of {db_files: [`Escaped of string | `Raw of string] list}
   | Erlc of {args: string list}
+  | Golang of {prog: string; args: string list}
   | Gradle of {prog: string; args: string list}
   | Hackc of {prog: string; args: string list}
   | Javac of {compiler: Javac.compiler; prog: string; args: string list}
@@ -113,6 +114,8 @@ let pp_mode fmt = function
       F.fprintf fmt "Swift driver mode:@\nprog = '%s' args = %a" prog Pp.cli_args args
   | Erlc {args} ->
       F.fprintf fmt "Erlc driver mode:@\nargs = %a" Pp.cli_args args
+  | Golang {prog; args} ->
+      F.fprintf fmt "Golang driver mode:@\nprog = '%s'@\nargs = %a" prog Pp.cli_args args
   | Hackc {prog; args} ->
       F.fprintf fmt "Hackc driver mode:@\nprog = '%s'@\nargs = %a" prog Pp.cli_args args
   | Textual {textualfiles} -> (
@@ -246,6 +249,9 @@ let capture ~changed_files mode =
       | Erlc {args} ->
           L.progress "Capturing in erlc mode...@." ;
           Erlang.capture ~command:"erlc" ~args
+      | Golang {prog; args} ->
+          L.progress "Capturing in go mode...@." ;
+          Golang.capture ~prog ~args
       | Hackc {prog; args} ->
           L.progress "Capturing in hackc mode...@." ;
           Hack.capture ~prog ~args
@@ -410,6 +416,8 @@ let assert_supported_mode required_analyzer requested_mode_string =
         Version.java_enabled
     | `Erlang ->
         Version.erlang_enabled
+    | `Golang ->
+        Version.golang_enabled
     | `Hack ->
         Version.hack_enabled
     | `Python ->
@@ -432,6 +440,8 @@ let assert_supported_mode required_analyzer requested_mode_string =
           "java"
       | `Erlang ->
           "erlang"
+      | `Golang ->
+          "golang"
       | `Hack ->
           "hack"
       | `Python ->
@@ -470,6 +480,8 @@ let assert_supported_build_system build_system =
       Config.string_of_build_system build_system |> assert_supported_mode `Erlang
   | BHackc ->
       Config.string_of_build_system build_system |> assert_supported_mode `Hack
+  | BGo ->
+      Config.string_of_build_system build_system |> assert_supported_mode `Golang
   | BPython ->
       Config.string_of_build_system build_system |> assert_supported_mode `Python
   | BRust ->
@@ -580,6 +592,8 @@ let mode_of_build_command build_cmd (buck_mode : BuckMode.t option) =
           Swiftc {prog; args}
       | BErlc ->
           Erlc {args}
+      | BGo ->
+          Golang {prog; args}
       | BHackc ->
           Hackc {prog; args}
       | BPython ->
